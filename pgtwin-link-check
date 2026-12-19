@@ -1,0 +1,33 @@
+#!/bin/bash
+# pgtwin-link-check: restart this node once if a network interface has no carrier after the boot.
+#
+# Seen in the lab (1 of 7 restarts after a self fence): a virtio NIC came up without carrier,
+# the node joined over the other corosync ring, was never promotable (pingd 0), but stayed out
+# as a standby until someone reset it. A second boot brought the carrier back.
+#
+# Checks every ethernet interface that NetworkManager manages (without carrier NetworkManager
+# sets no address, so the corosync ring addresses cannot be used to find the interfaces).
+# Waits up to WAIT seconds for carrier on all of them, otherwise restarts the node. At most one
+# restart per HOLD seconds (marker in /var/lib), so a cable that is really out causes no loop.
+WAIT=${WAIT:-90}; HOLD=${HOLD:-1800}; MARK=/var/lib/pgtwin-link-check.last
+log() { echo "$*"; }   # stdout goes to the journal (unit pgtwin-link-check)
+
+for s in $(seq 1 10); do
+    ifaces=$(nmcli -t -f DEVICE,TYPE,STATE dev 2>/dev/null | awk -F: '$2=="ethernet" && $3!="unmanaged" {print $1}' | xargs)
+    [ -n "$ifaces" ] && break; sleep 3
+done
+[ -z "$ifaces" ] && { log "no managed ethernet interface found, nothing to check"; exit 0; }
+
+for s in $(seq 1 "$WAIT"); do
+    down=""; for i in $ifaces; do [ "$(cat /sys/class/net/$i/carrier 2>/dev/null)" = 1 ] || down="$down $i"; done
+    [ -z "$down" ] && { log "carrier on $ifaces after ${s}s"; exit 0; }
+    sleep 1
+done
+last=$(cat $MARK 2>/dev/null || echo 0); now=$(date +%s)
+if [ $((now - last)) -lt "$HOLD" ]; then
+    log "no carrier on$down after ${WAIT}s; restarted for this $(( (now - last) / 60 )) min ago already, not again"
+    exit 1
+fi
+echo "$now" > $MARK; sync
+log "no carrier on$down after ${WAIT}s: restarting this node once"
+systemctl reboot

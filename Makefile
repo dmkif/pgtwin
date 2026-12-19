@@ -10,6 +10,7 @@ DOCDIR = $(PREFIX)/share/doc/$(NAME)
 OCF_DIR = $(LIBDIR)/ocf/resource.d/heartbeat
 OCF_LIB_DIR = $(LIBDIR)/ocf/lib/heartbeat
 SBIN_DIR = $(PREFIX)/sbin
+UNIT_DIR = $(PREFIX)/lib/systemd/system
 
 # Installation paths
 INSTALL_AGENT = $(DESTDIR)$(OCF_DIR)/$(NAME)
@@ -49,6 +50,9 @@ install:
 	install -m 0644 $(NAME)-container-lib.sh $(DESTDIR)$(OCF_LIB_DIR)/$(NAME)-container-lib.sh
 	install -d -m 0755 $(DESTDIR)$(SBIN_DIR)
 	install -m 0755 fence_pgtwin $(DESTDIR)$(SBIN_DIR)/fence_pgtwin
+	install -m 0755 pgtwin-register fence_pgtwin_register pgtwin-thaw-guard pgtwin-link-check $(DESTDIR)$(SBIN_DIR)/
+	install -d -m 0755 $(DESTDIR)$(UNIT_DIR)
+	install -m 0644 pgtwin-thaw-guard.service pgtwin-link-check.service $(DESTDIR)$(UNIT_DIR)/
 	install -d -m 0755 $(INSTALL_DOCS)
 	install -m 0644 README.md CHANGELOG.md QUICKSTART.md CHEATSHEET.md PROJECT_SUMMARY.md LICENSE VERSION $(INSTALL_DOCS)/
 	@echo "Installation complete."

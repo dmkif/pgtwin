@@ -1,0 +1,42 @@
+#!/bin/bash
+# Restarts this node at once if it stood still (VM paused, host hung) long enough for the peer to have dropped it
+# from the membership: the peer may have fenced it through the register and taken over meanwhile, and this node
+# must not rejoin the cluster with its old view (a short rejoin wipes transient attributes on the survivor).
+# Default limit = corosync token + consensus (the time after which the peer forms a membership without us);
+# LIMIT_MS overrides it. After a shorter standstill of at least the token time the peer may still have taken over:
+# for a few seconds the guard asks the register (pgtwin-register lost) and restarts the node if the peer won.
+# Replaces softdog, which did not fire after a freeze in the lab (2026-12-16).
+ms() { local u; read -r u _ < /proc/uptime; u=${u/./}; echo $((10#$u * 10)); }   # uptime in ms (10 ms steps)
+limit() {   # LIMIT_MS from the environment wins; otherwise read corosync again (it may start after this guard)
+    [ -n "$FIXED" ] && return
+    local t c
+    t=$(corosync-cmapctl -g runtime.config.totem.token 2>/dev/null | awk '{print $NF}')
+    c=$(corosync-cmapctl -g runtime.config.totem.consensus 2>/dev/null | awk '{print $NF}')
+    if [ -n "$t" ]; then n=$((t + ${c:-$((t * 12 / 10))})); TOKEN_MS=$t; else n=8000; TOKEN_MS=4000; fi   # corosync not running
+    [ "$n" != "$LIMIT_MS" ] && echo "pgtwin-thaw-guard: restarting the node after a standstill of $n ms" > /dev/kmsg
+    LIMIT_MS=$n
+}
+ask() {   # the peer may have won the register during our standstill: ask for a while, restart if so
+    local k out
+    for k in $(seq 1 ${ASK_ROUNDS:-16}); do
+        if out=$(timeout 3 pgtwin-register lost 2>/dev/null); then
+            pgtwin-register selffence "pgtwin-thaw-guard: $out"
+        fi
+        read -rt 0.5 _ <> <(:)
+    done
+}
+FIXED=$LIMIT_MS; TOKEN_MS=${TOKEN_MS:-4000}; limit; i=0; asking=
+last=$(ms)
+while :; do
+    read -rt 0.25 _ <> <(:)
+    now=$(ms)
+    if [ $((now - last)) -ge "$LIMIT_MS" ]; then
+        pgtwin-register selffence "pgtwin-thaw-guard: node stood still for $((now - last)) ms" || echo b > /proc/sysrq-trigger
+    fi
+    if [ $((now - last)) -ge "$TOKEN_MS" ] && ! { [ -n "$asking" ] && kill -0 "$asking" 2>/dev/null; }; then
+        echo "pgtwin-thaw-guard: node stood still for $((now - last)) ms, asking the register" > /dev/kmsg
+        ask & asking=$!
+    fi
+    last=$now
+    i=$((i + 1)); [ $((i % 40)) = 0 ] && limit
+done

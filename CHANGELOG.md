@@ -1,5 +1,20 @@
 ## [Unreleased]
 
+### Generation register: fencing without SBD
+- **New, opt-in: a generation register replaces disk-based SBD and `fence_pgtwin`** (doc/REGISTER.md).
+  One record `gen/holder/mode=sync|alone` outside both nodes, changed only by compare-and-set; the agent asks it
+  before every promote and before it acknowledges commits without the standby, so at most one node can ever
+  write alone. Backend `pve` (comment of a Proxmox directory mapping); the agent does nothing different while
+  `/etc/pgtwin-register.conf` does not exist. Lab: 0 acknowledged rows lost in all fault cases (partition,
+  killed host, frozen nodes, register unreachable); the same partition with `fence_pve` + `fence_pgtwin` lost
+  213 of 894.
+- With the peer gone the promotion relaxes right away and starts the VIP; the CIB bookkeeping follows in the
+  background (write gap after a failover 5-9.5 s with corosync token 1000).
+- New tools: `pgtwin-register`, `fence_pgtwin_register` (the only fence device per node; a primary that lost the
+  register resets its clients and restarts itself), `pgtwin-thaw-guard.service` (restarts a node after a
+  standstill), `pgtwin-link-check.service` (restarts a node once if a NIC has no carrier after the boot).
+  `test/test-pair-peer.sh` extracts the register helpers.
+
 ### Fast planned switchover
 - **A planned switchover (`crm resource move`, `crm node standby`) takes about 9 s instead of about 40 s**
   (lab, 1 vCPU nodes, writer through the VIP, 0 acknowledged writes lost; measurements in the pull request).

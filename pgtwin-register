@@ -1,0 +1,75 @@
+#!/bin/bash
+# Generation register for a pgtwin pair (lab prototype).
+#   pgtwin-register show | promote | relax | resync | lost | selffence <reason>
+# One record "gen=<n> holder=<node> mode=sync|alone", changed only by compare-and-set:
+#   promote  refused if the peer holds it with mode=alone, else gen+1, holder=self, mode=sync
+#   relax    before acknowledging commits without the standby: only the holder of the current gen
+#   resync   the standby is synchronous again: only the holder of the current gen
+#   lost     exit 0 if the peer holds the record while the local PostgreSQL still runs as primary: the peer took
+#            over, this node is fenced in effect and must go (its VIP and its clients hang otherwise)
+#   selffence  reset the PostgreSQL client connections (their commits hang in the sync wait, a dead node sends
+#            no RST and the clients wait for their own timeout), then restart this node at once
+# Exit: 0 done, 1 refused by the record, 2 register not reachable/writable (treat as refused).
+# Backend "pve": comment of a cluster-wide directory mapping (pmxcfs). Any Proxmox node can write it,
+# a node without quorum cannot. (A VM config is no carrier: its API is proxied to the VM's own host.)
+# Config /etc/pgtwin-register.conf: REG_URLS="https://h1:8006 ..." REG_ID=... REG_TOKENFILE=...
+#   REG_MAP="node=<n>,path=<existing dir>" (the API requires the map property on every write)
+#   REG_CURL="--cacert <file>" NODE=<this node> STATE=<file with our gen>
+. "${PGTWIN_REGISTER_CONF:-/etc/pgtwin-register.conf}"
+NODE=${NODE:-$(crm_node -n)}; STATE=${STATE:-/var/lib/pgtwin-register.gen}
+PGUSER=${PGUSER:-postgres}; PGPORT=${PGPORT:-5432}
+api() { # api <curl args...> <path>: first URL that answers
+    local u path="${*: -1}" out; set -- "${@:1:$#-1}"
+    for u in $REG_URLS; do
+        out=$(curl -s --connect-timeout 2 --max-time 8 $REG_CURL -K <(printf 'header = "Authorization: PVEAPIToken=%s"\n' "$(cat "$REG_TOKENFILE")") \
+            -w '\n%{http_code}' "$@" "$u/api2/json$path") || continue
+        CODE=${out##*$'\n'}; BODY=${out%$'\n'*}
+        case $CODE in 595|596|000) continue ;; esac
+        return 0
+    done
+    CODE=000; BODY=; return 1
+}
+load() { # -> GEN HOLDER MODE DIGEST
+    local d; GEN=; api "/cluster/mapping/dir/$REG_ID" && [ "$CODE" = 200 ] || return 1
+    DIGEST=$(sed -n 's/.*"digest":"\([0-9a-f]*\)".*/\1/p' <<<"$BODY")
+    d=$(sed -n 's/.*"description":"\([^"]*\)".*/\1/p' <<<"$BODY")
+    [[ $d =~ gen=([0-9]+)\ holder=([A-Za-z0-9._-]+)\ mode=(sync|alone) ]] && [ -n "$DIGEST" ] || return 1
+    GEN=${BASH_REMATCH[1]} HOLDER=${BASH_REMATCH[2]} MODE=${BASH_REMATCH[3]}
+}
+cas() { # cas <gen> <holder> <mode>
+    api -X PUT --data-urlencode "description=gen=$1 holder=$2 mode=$3" --data-urlencode "map=$REG_MAP" --data-urlencode "digest=$DIGEST" "/cluster/mapping/dir/$REG_ID"
+    [ "$CODE" = 200 ] && { echo "$1" > "$STATE"; echo "$3" > "$STATE.mode"; return 0; }
+    # No clear answer: the write may have happened. Only an exact read-back counts.
+    # A refused write by another node can never look like ours: the holder differs.
+    load && [ "$GEN $HOLDER $MODE" = "$1 $2 $3" ] && { echo "$1" > "$STATE"; echo "$3" > "$STATE.mode"; return 0; }
+    return 2
+}
+mine() { [ "$HOLDER" = "$NODE" ] && [ "$GEN" = "$(cat "$STATE" 2>/dev/null)" ]; }
+say() { echo "register: $*"; }
+if [ "$1" = selffence ]; then
+    echo "pgtwin-register: ${2:-self fence}, resetting clients and restarting" > /dev/kmsg
+    timeout 2 ss -K state established "( sport = :$PGPORT )" >/dev/null 2>&1
+    timeout 1 sync; echo b > /proc/sysrq-trigger; exit 0
+fi
+load || { say "not readable (http $CODE)"; exit 2; }
+case $1 in
+    show) echo "gen=$GEN holder=$HOLDER mode=$MODE" ;;
+    lost)
+        [ -n "$HOLDER" ] && [ "$HOLDER" != "$NODE" ] || exit 1
+        [ "$(timeout 5 runuser -u "$PGUSER" -- psql -p "$PGPORT" -Atc 'SELECT pg_is_in_recovery()' 2>/dev/null)" = f ] || exit 1
+        say "lost: $HOLDER holds gen $GEN while the local PostgreSQL is a primary" ;;
+    promote)
+        if [ "$HOLDER" != "$NODE" ] && [ "$MODE" = alone ]; then say "refused: $HOLDER acknowledged commits alone (gen $GEN)"; exit 1; fi
+        # Already won (by the fence agent) and nobody else since: no second write
+        mine && { echo "$MODE" > "$STATE.mode"; say "promote: already holder, gen $GEN mode=$MODE"; exit 0; }
+        m=sync; [ "$HOLDER" = "$NODE" ] && m=$MODE
+        cas $((GEN + 1)) "$NODE" $m || { say "promote: compare-and-set failed (http $CODE)"; exit 2; }
+        say "promote granted: gen $((GEN + 1)) mode=$m" ;;
+    relax|resync)
+        m=alone; [ $1 = resync ] && m=sync
+        mine || { say "$1 refused: record is gen $GEN holder $HOLDER, ours is gen $(cat "$STATE" 2>/dev/null)"; exit 1; }
+        [ "$MODE" = $m ] && exit 0
+        cas "$GEN" "$NODE" $m || { say "$1: compare-and-set failed (http $CODE)"; exit 2; }
+        say "$1 granted: gen $GEN mode=$m" ;;
+    *) echo "usage: $0 show|promote|relax|resync|lost"; exit 2 ;;
+esac

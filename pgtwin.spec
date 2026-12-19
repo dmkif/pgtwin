@@ -34,6 +34,7 @@ Requires:       util-linux
 
 # Build dependencies (minimal for noarch shell script)
 BuildRequires:  bash
+BuildRequires:  systemd-rpm-macros
 
 %description
 pgtwin (PostgreSQL Twin) is a production-ready OCF resource agent for
@@ -78,6 +79,13 @@ install -m 0755 pgtwin %{buildroot}%{_prefix}/lib/ocf/resource.d/heartbeat/pgtwi
 install -m 0755 pgtwin-migrate %{buildroot}%{_prefix}/lib/ocf/resource.d/heartbeat/pgtwin-migrate
 install -d -m 0755 %{buildroot}%{_sbindir}
 install -m 0755 fence_pgtwin %{buildroot}%{_sbindir}/fence_pgtwin
+# Generation register (opt-in: nothing runs until /etc/pgtwin-register.conf exists
+# and the services are enabled, see doc/REGISTER.md)
+for f in pgtwin-register fence_pgtwin_register pgtwin-thaw-guard pgtwin-link-check; do
+    install -m 0755 $f %{buildroot}%{_sbindir}/$f
+done
+install -d -m 0755 %{buildroot}%{_unitdir}
+install -m 0644 pgtwin-thaw-guard.service pgtwin-link-check.service %{buildroot}%{_unitdir}/
 # Container mode library, sourced by pgtwin from OCF_FUNCTIONS_DIR
 install -d -m 0755 %{buildroot}%{_prefix}/lib/ocf/lib/heartbeat
 install -m 0644 pgtwin-container-lib.sh %{buildroot}%{_prefix}/lib/ocf/lib/heartbeat/pgtwin-container-lib.sh
@@ -104,6 +112,12 @@ install -m 0644 doc/* %{buildroot}%{_docdir}/%{name}/
 %{_prefix}/lib/ocf/resource.d/heartbeat/pgtwin-migrate
 %{_prefix}/lib/ocf/lib/heartbeat/pgtwin-container-lib.sh
 %{_sbindir}/fence_pgtwin
+%{_sbindir}/pgtwin-register
+%{_sbindir}/fence_pgtwin_register
+%{_sbindir}/pgtwin-thaw-guard
+%{_sbindir}/pgtwin-link-check
+%{_unitdir}/pgtwin-thaw-guard.service
+%{_unitdir}/pgtwin-link-check.service
 %license %{_docdir}/%{name}/LICENSE
 
 %files doc

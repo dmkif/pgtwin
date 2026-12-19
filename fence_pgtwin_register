@@ -1,0 +1,63 @@
+#!/bin/bash
+# Fence agent on top of the generation register (lab prototype). The only fence device of a node, no topology.
+# "off"/"reboot" of the peer succeeds only if this node wins the register:
+#   this node is the holder (primary): relax   - the peer can no longer promote
+#   otherwise (standby):               promote - the peer can no longer acknowledge commits alone
+# The loser gets a failure and powers nothing off. The winner also power-cycles the peer, if
+# /etc/pgtwin-register.power exists (executable: $1 = peer node name). The register gives the safety, the power
+# cycle only cleans up (old VIP, stale reads): it runs in the background
+# (POWER_WAIT > 0: wait that many seconds for it).
+action=; peer=
+if [ "$1" = -o ]; then action=$2
+elif [ ! -t 0 ]; then while IFS='=' read -r k v; do case $k in action) action=$v ;; nodename|port|plug) peer=$v ;; esac; done; fi
+log() { logger -t fence_pgtwin_register "$*"; echo "$*" >&2; }
+R=/usr/sbin/pgtwin-register; POWER=/etc/pgtwin-register.power; POWER_WAIT=${POWER_WAIT:-0}
+power_cycle() {
+    [ -x $POWER ] && [ -n "$peer" ] || return 0
+    local st=/run/pgtwin-power.$peer i
+    rm -f $st
+    setsid bash -c 'exec 9>/run/pgtwin-power.lock; flock -n 9 || exit 0
+        timeout 120 "$1" "$2" >/dev/null 2>&1; rc=$?; echo $rc > "$3"
+        logger -t fence_pgtwin_register "power cycle of $2 finished: rc=$rc"' _ $POWER "$peer" $st </dev/null >/dev/null 2>&1 &
+    [ "$POWER_WAIT" = 0 ] && return 0
+    for i in $(seq 1 $((POWER_WAIT * 5))); do
+        [ -s $st ] && return 0
+        sleep 0.2
+    done
+    log "power cycle of $peer not finished after ${POWER_WAIT}s, going on without it"
+}
+case "$action" in
+  metadata) cat <<'X'
+<?xml version="1.0" ?>
+<resource-agent name="fence_pgtwin_register" shortdesc="Confirms a fence by winning the pgtwin generation register">
+<longdesc>Succeeds only for the winner of the register; the winner also power-cycles the peer if possible.</longdesc><vendor-url>https://github.com/azouhr/pgtwin</vendor-url>
+<parameters><parameter name="action" unique="0" required="0"><getopt mixed="-o"/><content type="string" default="reboot"/><shortdesc lang="en">Action</shortdesc></parameter>
+<parameter name="port" unique="0" required="0"><getopt mixed="-n"/><content type="string"/><shortdesc lang="en">Node to fence</shortdesc></parameter></parameters>
+<actions><action name="on" automatic="0"/><action name="off"/><action name="reboot"/><action name="status"/><action name="monitor"/><action name="metadata"/></actions>
+</resource-agent>
+X
+  exit 0 ;;
+  # Does not depend on the register: an outage must not mark the fence device as failed
+  monitor|status) [ -x $R ] && [ -f /etc/pgtwin-register.conf ] || exit 1
+    $R show >/dev/null || log "register not readable: no takeover and no writing alone until it is back"
+    exit 0 ;;
+  on) exit 0 ;;
+  off|reboot)
+    me=$(crm_node -n)   # not earlier: it blocks while the cluster starts
+    rec=$($R show) || { log "$action $peer: register not readable, refused"; exit 1; }
+    case "$rec" in
+      *"holder=$me "*) op=relax ;;
+      *) # A running primary never promotes through the register: the peer won the race already. This node is
+         # fenced in effect: restart it at once, so its VIP goes and its clients reconnect to the new primary.
+         if out=$($R lost 2>&1); then
+             log "$action $peer: refused, $out: restarting this node"
+             [ "${SELF_FENCE:-1}" = 1 ] && $R selffence "fence_pgtwin_register: $out"
+             exit 1
+         fi
+         op=promote ;;
+    esac
+    out=$($R $op 2>&1); rc=$?
+    log "$action $peer: $op rc=$rc $out"; [ $rc = 0 ] || exit 1
+    power_cycle; exit 0 ;;
+  *) exit 1 ;;
+esac

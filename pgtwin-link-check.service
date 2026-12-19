@@ -1,0 +1,9 @@
+[Unit]
+Description=Restart this pgtwin node once if a network interface has no carrier after the boot
+After=NetworkManager.service
+[Service]
+Type=exec
+ExecStart=/usr/sbin/pgtwin-link-check
+SyslogIdentifier=pgtwin-link-check
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,10 @@
+[Unit]
+Description=Restart this pgtwin node if it stood still
+Before=corosync.service pacemaker.service
+[Service]
+ExecStart=/usr/sbin/pgtwin-thaw-guard
+Restart=always
+CPUSchedulingPolicy=fifo
+CPUSchedulingPriority=80
+[Install]
+WantedBy=multi-user.target

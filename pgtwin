@@ -845,6 +845,49 @@ node_unsynced_since() {
     crm_attribute -N "$1" -n "$(unsynced_attr)" -l forever -G -q 2>/dev/null
 }
 
+# Generation register (optional, lab prototype): /usr/sbin/pgtwin-register with
+# its config present. Unlike the CIB marker it is shared by both sides of a
+# partition. $1 = promote|relax|resync; false = not allowed or not reachable.
+register_enabled() { [ -x /usr/sbin/pgtwin-register ] && [ -f /etc/pgtwin-register.conf ]; }
+register_gate() {
+    local out rc
+    register_enabled || return 0
+    [ "${OCF_RESKEY_rep_mode}" = "sync" ] || return 0
+    out=$(/usr/sbin/pgtwin-register "$1" 2>&1); rc=$?
+    [ -n "$out" ] && ocf_log info "$out"
+    return $rc
+}
+register_alone() { register_enabled && [ "$(cat /var/lib/pgtwin-register.gen.mode 2>/dev/null)" = "alone" ]; }
+
+# After a promotion with the peer gone (lab, register): take mode=alone in the
+# register, then stop waiting for the standby. Returns 1 (normal path) if the
+# register is off, the peer is a member, or the register refuses.
+register_fast_relax() {
+    register_enabled || return 1
+    [ "${OCF_RESKEY_rep_mode}" = "sync" ] || return 1
+    [ -z "$(pgtwin_peer_member)" ] || return 1
+    register_alone || register_gate relax || return 1
+    run_as_pguser sh -c "${PSQL} -p ${OCF_RESKEY_pgport} -Atc \"ALTER SYSTEM SET synchronous_standby_names = ''\" -c \"SELECT pg_reload_conf()\"" >/dev/null 2>&1 || return 1
+    ocf_log info "register: peer gone, acknowledging alone right after the promotion (bookkeeping follows in the background)"
+    return 0
+}
+
+# Background part of a fast promotion: wait until the VIP is up (or 30 s), so
+# that no CIB write aborts the transition before the VIP starts
+register_promote_bookkeeping() {
+    local i=0
+    exec </dev/null >/dev/null 2>&1
+    if [ -n "${OCF_RESKEY_vip}" ]; then
+        while [ $i -lt 300 ] && ! ip -4 -o addr show 2>/dev/null | grep -q " ${OCF_RESKEY_vip}/"; do
+            sleep 0.1; i=$((i + 1))
+        done
+    fi
+    mark_peer_unsynced
+    set_promotion_eligibility "promoted"
+    update_application_name_in_config promote
+    [ -n "${OCF_RESKEY_slot_name}" ] && create_replication_slot
+}
+
 # Set the marker on the peer and wait until it is in the CIB. Returns 1 if it
 # could not be written: the caller must then keep waiting for the standby.
 mark_peer_unsynced() {
@@ -854,6 +897,10 @@ mark_peer_unsynced() {
     peer=$(pgtwin_peer)
     if [ -z "$peer" ]; then
         ocf_log err "Cannot record the standby as not in sync: the peer of this node is undetermined ($(pair_config_problem)); keeping synchronous replication"
+        return 1
+    fi
+    if ! register_alone && ! register_gate relax; then
+        ocf_log err "The register does not allow this node to acknowledge commits alone: keeping synchronous replication"
         return 1
     fi
     [ -n "$(node_unsynced_since "$peer")" ] && return 0
@@ -900,7 +947,7 @@ clear_peer_unsynced_if_synced() {
     # cold start or lone restart (lab 2026-11-12: no candidate at all).
     clear_own_unsynced_if_peer_follows "$app"
 
-    [ -n "$(node_unsynced_since "$peer")" ] || return 0
+    [ -n "$(node_unsynced_since "$peer")" ] || register_alone || return 0
     target_file="$(dirname "${PGDATA}")/.pgtwin_unsynced_target"
     if [ ! -s "$target_file" ]; then
         res=$(run_as_pguser sh -c "${PSQL} -p ${OCF_RESKEY_pgport} -Atc \"SELECT pg_current_wal_lsn() FROM pg_stat_replication WHERE application_name = '${app}' AND state = 'streaming' AND sync_state IN ('sync', 'quorum') LIMIT 1\"" 2>/dev/null)
@@ -917,6 +964,7 @@ clear_peer_unsynced_if_synced() {
         res=$(run_as_pguser sh -c "${PSQL} -p ${OCF_RESKEY_pgport} -Atc \"${done_sql}\"" 2>/dev/null)
         case "$res" in
             done)
+                register_gate resync || return 0
                 crm_attribute -N "$peer" -n "$(unsynced_attr)" -l forever -D >/dev/null 2>&1
                 rm -f "$target_file"
                 ocf_log info "${peer} is in sync again (flushed past ${target}): removed $(unsynced_attr), it is a promotion candidate again"
@@ -948,7 +996,7 @@ clear_peer_unsynced_after_clean_stop() {
     rep_user=$(get_replication_user 2>/dev/null)
     [ -n "$rep_user" ] || return 0
     ok=$(run_as_pguser sh -c "${REMOTE_PGENV} PGCONNECT_TIMEOUT=3 ${PSQL} -h ${peer_host} -p ${OCF_RESKEY_pgport} -U ${rep_user} -d postgres -Atc \"SELECT pg_is_in_recovery() AND pg_wal_lsn_diff(pg_last_wal_receive_lsn(), '${ckpt}') > 0\"" 2>/dev/null)
-    if [ "$ok" = "t" ]; then
+    if [ "$ok" = "t" ] && register_gate resync; then
         crm_attribute -N "$peer" -n "$(unsynced_attr)" -l forever -D >/dev/null 2>&1
         rm -f "$(dirname "${PGDATA}")/.pgtwin_unsynced_target"
         ocf_log info "${peer} received all WAL up to this node's shutdown checkpoint ${ckpt}: removed $(unsynced_attr)"
@@ -1806,6 +1854,7 @@ update_application_name_in_config() {
             # commits first; without that record keep waiting for it
             if [ -z "$safe_sync" ] && ! mark_peer_unsynced; then
                 safe_sync="$current_sync"
+                register_enabled && safe_sync="${current_sync:-*}"
             fi
 
             if [ "$current_sync" != "$safe_sync" ]; then
@@ -4761,6 +4810,11 @@ pgsql_promote() {
         ocf_log warn "⚠️  FORCED PROMOTION - Safety checks bypassed! This may cause data loss!"
     fi
 
+    if [ "${OCF_RESKEY_force_promotion:-false}" != "true" ] && ! register_gate promote; then
+        ocf_exit_reason "The register does not allow a promotion"
+        return $OCF_ERR_GENERIC
+    fi
+
     # Make sure the slot exists before the promotion (see prepare_standby_slot)
     prepare_standby_slot
 
@@ -4795,6 +4849,16 @@ pgsql_promote() {
             crm_attribute -N "$(get_cluster_node_name)" -n "$(alone_override_attr)" -l reboot -D >/dev/null 2>&1
             # Clients of the old primary: reset them once the VIP is up here
             tickle_after_promote
+
+            # Register (lab): with the peer gone, relax right away and let the
+            # VIP start; the bookkeeping below (CIB marker, promotion score,
+            # application_name, slot) follows in the background. Without the
+            # register the CIB marker is the only protection and must come
+            # first, so this path is register-only.
+            if [ "$handover" != "true" ] && register_fast_relax; then
+                register_promote_bookkeeping &
+                return $OCF_SUCCESS
+            fi
 
             # Relative promotion score: this node now wins against a stale
             # primary that shows up after a stall or partition. Not after a
