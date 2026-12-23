@@ -2665,8 +2665,17 @@ drop_permanent_promotion_score() {
 # password it can never answer in a setup following QUICKSTART.md)
 no_primary_in_cluster() {
     local peer peer_host state rep_user opts=""
-    peer=$(pgtwin_peer_member) || return 1
-    [ -n "$peer" ] || return 1
+    peer=$(pgtwin_peer_member)
+    if [ -z "$peer" ]; then
+        # The peer is not a member. With fencing, a peer the cluster recorded as
+        # offline and clean (fenced or stopped) runs no PostgreSQL; then only the
+        # CIB can still show a primary. Without this, a standby vetoed in the
+        # seconds before its primary dropped out stayed vetoed for as long as the
+        # peer stayed away, and the pair had no primary. Promotion itself is still
+        # guarded (promotion_alone_blocked, data-state comparison).
+        fencing_enabled && peer_offline_clean "$(pgtwin_peer)" && no_promoted_instance_in_cib && return 0
+        return 1
+    fi
     peer_host=$(resolve_cluster_node_to_hostname "$peer") || return 1
     rep_user=$(get_replication_user 2>/dev/null)
     [ -n "$rep_user" ] && opts="-U ${rep_user} -d postgres"
@@ -4274,45 +4283,13 @@ check_promotion_safety() {
         return 0
     fi
 
-    # SAFETY CHECK v1.6.14: Single-node promotion guard
-    # If we're alone (the peer of this pair is not a cluster member) with sync
-    # replication configured, this indicates a double-failure scenario where we
-    # should NOT promote. Before 1.8.4 this counted all cluster members, so it
-    # never applied in a cluster with a second pgtwin pair.
-    if command -v crm_node >/dev/null 2>&1; then
-        if [ -z "$(pgtwin_peer_member)" ]; then
-            # We're alone - check if sync replication is configured
-            # Use postgres -C to query config (works with any config file structure)
-            local sync_standby=$(get_pg_config_value "synchronous_standby_names")
-
-            if [ -n "$sync_standby" ]; then
-                # Sync replication configured but we're alone - likely double failure
-                ocf_log err "⚠️  REFUSING PROMOTION: Single node with sync replication ⚠️"
-                ocf_log err "synchronous_standby_names='${sync_standby}'"
-                ocf_log err ""
-                ocf_log err "This suggests a double-failure scenario where:"
-                ocf_log err "  - Both nodes crashed"
-                ocf_log err "  - This node (former standby) booted first"
-                ocf_log err "  - Other node (former primary) may have newer data"
-                ocf_log err ""
-                ocf_log err "If this node was the primary when standby failed, pgtwin"
-                ocf_log err "would have disabled sync replication. Since sync is still"
-                ocf_log err "enabled, this was likely the STANDBY node."
-                ocf_log err ""
-                ocf_log err "REFUSING promotion to prevent data loss!"
-                ocf_log err ""
-                ocf_log err "Recovery options:"
-                ocf_log err "  1. WAIT for other node (former primary) to join (RECOMMENDED)"
-                ocf_log err "  2. Check timelines on both nodes to confirm which has latest data"
-                ocf_log err "  3. Only if confirmed this node has latest data:"
-                ocf_log err "     - Stop cluster: crm configure property maintenance-mode=true"
-                ocf_log err "     - Remove: rm ${PGDATA}/standby.signal"
-                ocf_log err "     - Disable sync and restart cluster"
-                ocf_log err ""
-                return 1
-            fi
-        fi
-    fi
+    # The v1.6.14 single-node guard (refuse when alone with synchronous_standby_names
+    # set) is gone: on a standby that value is a stale leftover (a fenced former
+    # primary keeps it when it rejoins without pg_rewind), so the guard refused a
+    # survivor whose peer had been fenced. The case it was written for, a cold
+    # start after a double failure with the former standby booting first, is
+    # covered by promotion_alone_blocked in pgsql_promote (no streamed flag and no
+    # alone_ok file after a reboot).
 
     # Data-state guard: a stale standby must not win against a peer that holds
     # newer data (staggered shutdown of both nodes, see promotion_decision)
